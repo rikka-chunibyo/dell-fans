@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def die(message: str, code: int = 1):
+    print(f"Error: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def read_text(path: Path, default="") -> str:
+    try:
+        return path.read_text().strip()
+    except (OSError, PermissionError):
+        return default
+
+
+def read_int(path: Path, default=0) -> int:
+    try:
+        return int(read_text(path))
+    except (ValueError, TypeError):
+        return default
+
+
+def ensure_root():
+    if os.geteuid() == 0:
+        return
+
+    sudo = shutil.which("sudo")
+    if not sudo:
+        die("Fan control requires root. Run this script as root.")
+
+    # Preserve FANS_BACKEND if the user explicitly selected one.
+    os.execvp(
+        sudo,
+        [
+            sudo,
+            "-E",
+            sys.executable,
+            os.path.realpath(__file__),
+            *sys.argv[1:],
+        ],
+    )
+
+
+def run(cmd, timeout=10, quiet=False, capture=False):
+    kwargs = {}
+
+    if quiet:
+        kwargs["stdout"] = subprocess.DEVNULL
+        kwargs["stderr"] = subprocess.DEVNULL
+
+    if capture:
+        kwargs["capture_output"] = True
+        kwargs["text"] = True
+
+    return subprocess.run(
+        cmd,
+        check=True,
+        timeout=timeout,
+        **kwargs,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hardware detection
+# ---------------------------------------------------------------------------
+
+def dmi(name: str) -> str:
+    return read_text(Path("/sys/class/dmi/id") / name)
+
+
+def find_dell_smm():
+    hwmon_root = Path("/sys/class/hwmon")
+
+    if not hwmon_root.exists():
+        return None
+
+    for hwmon in sorted(hwmon_root.glob("hwmon*")):
+        if read_text(hwmon / "name") == "dell_smm":
+            return hwmon
+
+    return None
+
+
+def ipmi_available() -> bool:
+    if not shutil.which("ipmitool"):
+        return False
+
+    try:
+        run(["ipmitool", "mc", "info"], timeout=5, quiet=True)
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return False
+
+
+def is_dell() -> bool:
+    return "dell" in dmi("sys_vendor").lower()
+
+
+def is_poweredge() -> bool:
+    return "poweredge" in dmi("product_name").lower()
+
+
+def choose_backend():
+    override = os.environ.get("FANS_BACKEND", "").strip().lower()
+
+    if override:
+        if override in ("smm", "dell-smm", "dell_smm"):
+            hwmon = find_dell_smm()
+            if not hwmon:
+                die("FANS_BACKEND=dell-smm requested, but dell_smm hwmon was not found.")
+            return "dell-smm", hwmon
+
+        if override in ("ipmi", "ipmitool"):
+            if not ipmi_available():
+                die("FANS_BACKEND=ipmi requested, but a working local ipmitool BMC was not found.")
+            return "ipmi", None
+
+        die("FANS_BACKEND must be either 'dell-smm' or 'ipmi'.")
+
+    # On PowerEdge, prefer the proper iDRAC/IPMI interface.
+    if is_dell() and is_poweredge() and ipmi_available():
+        return "ipmi", None
+
+    # Precision/T5810/etc.
+    hwmon = find_dell_smm()
+    if hwmon:
+        return "dell-smm", hwmon
+
+    # Do not blindly send Dell raw IPMI commands to an unknown BMC.
+    if ipmi_available():
+        die(
+            "A BMC was detected, but this machine was not recognized as a "
+            "Dell PowerEdge. Refusing to send Dell raw fan commands.\n"
+            "If you know they are supported, run with FANS_BACKEND=ipmi."
+        )
+
+    die("No supported fan-control backend found.")
+
+
+# ---------------------------------------------------------------------------
+# dell_smm_hwmon backend
+# ---------------------------------------------------------------------------
+
+def smm_active_channels(hwmon: Path):
+    """
+    Find apparently populated fan channels.
+
+    The T5810, for example, exposes pwm2/fan2 but fan2 isn't actually populated.
+    We consider a channel real if it reports either a positive current RPM or
+    a positive advertised maximum RPM.
+    """
+
+    channels = []
+
+    for pwm_path in sorted(hwmon.glob("pwm*")):
+        match = re.fullmatch(r"pwm(\d+)", pwm_path.name)
+        if not match:
+            continue
+
+        n = int(match.group(1))
+
+        fan_input = hwmon / f"fan{n}_input"
+        fan_max = hwmon / f"fan{n}_max"
+        enable = hwmon / f"pwm{n}_enable"
+
+        if not fan_input.exists() or not enable.exists():
+            continue
+
+        current_rpm = read_int(fan_input, 0)
+        max_rpm = read_int(fan_max, 0)
+
+        if current_rpm > 0 or max_rpm > 0:
+            channels.append(n)
+
+    return channels
+
+
+def sysfs_write(path: Path, value):
+    with path.open("w") as f:
+        f.write(f"{value}\n")
+
+
+def smm_label(hwmon: Path, channel: int):
+    label = read_text(hwmon / f"fan{channel}_label")
+    return label or f"Fan {channel}"
+
+
+def smm_mode(hwmon: Path, channel: int):
+    value = read_int(hwmon / f"pwm{channel}_enable", -1)
+
+    if value == 2:
+        return "auto"
+    if value == 1:
+        return "manual"
+
+    return "unknown"
+
+
+def smm_show_rpm(hwmon: Path, channels):
+    for n in channels:
+        rpm = read_int(hwmon / f"fan{n}_input", -1)
+        max_rpm = read_int(hwmon / f"fan{n}_max", 0)
+        label = smm_label(hwmon, n)
+        mode = smm_mode(hwmon, n)
+
+        if rpm < 0:
+            print(f"  fan{n}: {label}: unavailable ({mode})")
+            continue
+
+        if max_rpm > 0:
+            percent = round((rpm / max_rpm) * 100)
+            print(
+                f"  fan{n}: {label}: {rpm} RPM "
+                f"(~{percent}% of {max_rpm} max, {mode})"
+            )
+        else:
+            print(f"  fan{n}: {label}: {rpm} RPM ({mode})")
+
+
+def smm_status(hwmon: Path):
+    channels = smm_active_channels(hwmon)
+
+    if not channels:
+        die(f"dell_smm found at {hwmon}, but no populated fans were found.")
+
+    print(f"Backend: dell_smm ({hwmon})")
+    print("Current fan speeds:")
+    smm_show_rpm(hwmon, channels)
+
+
+def smm_set(hwmon: Path, percent: int):
+    channels = smm_active_channels(hwmon)
+
+    if not channels:
+        die(f"dell_smm found at {hwmon}, but no populated controllable fans were found.")
+
+    # Standard hwmon PWM value: 0..255
+    pwm_value = round(percent * 255 / 100)
+
+    print(f"Backend: dell_smm ({hwmon})")
+    print(f"Setting fans to {percent}% (PWM {pwm_value}/255)")
+
+    if percent == 0:
+        print("WARNING: 0% may stop the fans completely.")
+
+    changed = []
+
+    try:
+        for n in channels:
+            enable = hwmon / f"pwm{n}_enable"
+            pwm = hwmon / f"pwm{n}"
+
+            # 1 = manual fan control.
+            sysfs_write(enable, 1)
+            changed.append(n)
+
+            # Select requested PWM level.
+            sysfs_write(pwm, pwm_value)
+
+    except Exception:
+        print(
+            "Fan setting failed; returning changed fans to BIOS control...",
+            file=sys.stderr,
+        )
+
+        for n in changed:
+            try:
+                sysfs_write(hwmon / f"pwm{n}_enable", 2)
+            except OSError:
+                pass
+
+        raise
+
+    # Give the fans a moment to react before measuring them.
+    time.sleep(1)
+
+    print("Current fan speeds:")
+    smm_show_rpm(hwmon, channels)
+
+    print(
+        "Manual fan control is active. "
+        "Use './fans restore' to return to BIOS control."
+    )
+
+
+def smm_restore(hwmon: Path):
+    # Restore every exposed enable channel, even if a fan currently reads 0 RPM.
+    enable_paths = []
+
+    for path in sorted(hwmon.glob("pwm*_enable")):
+        if re.fullmatch(r"pwm\d+_enable", path.name):
+            enable_paths.append(path)
+
+    if not enable_paths:
+        die("dell_smm exists, but no pwm*_enable controls were found.")
+
+    print(f"Backend: dell_smm ({hwmon})")
+    print("Returning fan control to BIOS...")
+
+    failures = []
+
+    for enable in enable_paths:
+        try:
+            # 2 = automatic BIOS fan control.
+            sysfs_write(enable, 2)
+        except OSError as exc:
+            failures.append((enable, exc))
+
+    if failures:
+        for path, exc in failures:
+            print(f"Failed restoring {path.name}: {exc}", file=sys.stderr)
+        die("One or more fans could not be restored to BIOS control.")
+
+    time.sleep(1)
+
+    print("Fan control restored to BIOS.")
+
+    channels = smm_active_channels(hwmon)
+
+    if channels:
+        print("Current fan speeds:")
+        smm_show_rpm(hwmon, channels)
+
+
+# ---------------------------------------------------------------------------
+# Dell PowerEdge / iDRAC IPMI backend
+# ---------------------------------------------------------------------------
+
+def ipmi_raw(*values):
+    args = ["ipmitool", "raw"]
+
+    for value in values:
+        args.append(f"0x{value:02x}")
+
+    run(args)
+
+
+def ipmi_show_rpm():
+    try:
+        result = run(
+            ["ipmitool", "sdr", "type", "Fan"],
+            timeout=10,
+            capture=True,
+        )
+    except subprocess.CalledProcessError:
+        print("  Unable to read fan RPM sensors from BMC.")
+        return
+    except subprocess.TimeoutExpired:
+        print("  Timed out reading fan RPM sensors from BMC.")
+        return
+
+    lines = [
+        line.strip()
+        for line in result.stdout.splitlines()
+        if line.strip()
+    ]
+
+    if not lines:
+        print("  No fan RPM sensors reported by BMC.")
+        return
+
+    for line in lines:
+        print(f"  {line}")
+
+
+def ipmi_status():
+    print("Backend: Dell iDRAC/IPMI")
+    print("Current fan speeds:")
+    ipmi_show_rpm()
+
+
+def ipmi_set(percent: int):
+    print("Backend: Dell iDRAC/IPMI")
+    print(f"Setting fans to {percent}% (raw speed 0x{percent:02x})")
+
+    if percent == 0:
+        print("WARNING: 0% may stop the fans completely.")
+
+    # Disable automatic iDRAC fan control.
+    ipmi_raw(0x30, 0x30, 0x01, 0x00)
+
+    try:
+        # Dell expects the final byte as a 0..100 percentage.
+        ipmi_raw(0x30, 0x30, 0x02, 0xFF, percent)
+    except Exception:
+        print(
+            "Fan setting failed; restoring iDRAC automatic control...",
+            file=sys.stderr,
+        )
+
+        try:
+            ipmi_raw(0x30, 0x30, 0x01, 0x01)
+        except Exception:
+            pass
+
+        raise
+
+    time.sleep(1)
+
+    print("Current fan speeds:")
+    ipmi_show_rpm()
+
+    print(
+        "Manual fan control is active. "
+        "Use './fans restore' to return to iDRAC control."
+    )
+
+
+def ipmi_restore():
+    print("Backend: Dell iDRAC/IPMI")
+    print("Returning fan control to iDRAC...")
+
+    ipmi_raw(0x30, 0x30, 0x01, 0x01)
+
+    time.sleep(1)
+
+    print("Fan control restored to iDRAC.")
+    print("Current fan speeds:")
+    ipmi_show_rpm()
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def usage():
+    print(f"""Usage:
+  {sys.argv[0]} <0-100>
+  {sys.argv[0]} status
+  {sys.argv[0]} restore
+
+Examples:
+  {sys.argv[0]} 25
+  {sys.argv[0]} 50
+  {sys.argv[0]} 100
+  {sys.argv[0]} status
+  {sys.argv[0]} restore
+""")
+
+
+def main():
+    if len(sys.argv) != 2:
+        usage()
+        sys.exit(2)
+
+    arg = sys.argv[1].strip().lower()
+
+    if arg not in ("restore", "status"):
+        try:
+            percent = int(arg)
+        except ValueError:
+            usage()
+            die("Fan speed must be an integer from 0 to 100.")
+
+        if not 0 <= percent <= 100:
+            die("Fan speed must be between 0 and 100.")
+
+    ensure_root()
+
+    backend, hwmon = choose_backend()
+
+    if arg == "status":
+        if backend == "dell-smm":
+            smm_status(hwmon)
+        else:
+            ipmi_status()
+        return
+
+    if arg == "restore":
+        if backend == "dell-smm":
+            smm_restore(hwmon)
+        else:
+            ipmi_restore()
+        return
+
+    if backend == "dell-smm":
+        smm_set(hwmon, percent)
+    else:
+        ipmi_set(percent)
+
+
+if __name__ == "__main__":
+    main()
